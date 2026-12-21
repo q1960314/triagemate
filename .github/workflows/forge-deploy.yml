@@ -1,0 +1,20 @@
+name: Forge deploy
+on:
+  workflow_dispatch:
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      FORGE_EMAIL: lymmwang@gmail.com
+      FORGE_API_TOKEN: ${{ secrets.FORGE_API_TOKEN }}
+      FORGE_DISABLE_ANALYTICS: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install -g @forge/cli
+      - run: forge whoami
+      - run: forge deploy -e production --non-interactive
+      - run: forge install --upgrade -s one-atlas-edjr.atlassian.net -p Jira -e production --non-interactive --confirm-scopes
+        
