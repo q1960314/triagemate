@@ -9,49 +9,7 @@
 // names a real issue field, a real linked issue key, or a real project label.
 
 import api, { route } from '@forge/api';
-
-// Jira priority names, ordered from lowest to highest. The suggestion score
-// is an index into this list, so the mapping is explicit and auditable.
-const PRIORITIES = ['Lowest', 'Low', 'Medium', 'High', 'Highest'];
-
-// Words that signal urgency when they appear in the summary or description.
-// Each entry is [pattern, points, label shown in the reason]. Patterns are
-// matched case-insensitively against the plain-text summary + description.
-const URGENCY_SIGNALS = [
-  // Critical: the product is broken for users right now.
-  [/\bcrash(es|ed|ing)?\b/i, 2, 'crash'],
-  [/崩溃/, 2, '崩溃'],
-  [/\bdown\b/i, 2, 'down'],
-  [/宕机/, 2, '宕机'],
-  [/data loss/i, 2, 'data loss'],
-  [/数据丢失/, 2, '数据丢失'],
-  [/security/i, 2, 'security'],
-  [/安全漏洞/, 2, '安全漏洞'],
-  [/\bblocked\b/i, 2, 'blocked'],
-  [/阻塞/, 2, '阻塞'],
-  [/cannot log ?in/i, 2, 'cannot log in'],
-  [/无法登录/, 2, '无法登录'],
-  [/production/i, 1, 'production'],
-  [/生产环境/, 1, '生产环境'],
-  // Major: something is wrong and needs fixing soon.
-  [/\berror\b/i, 1, 'error'],
-  [/错误/, 1, '错误'],
-  [/\bfail(ed|ure|ing)?\b/i, 1, 'fail'],
-  [/失败/, 1, '失败'],
-  [/\bbroken\b/i, 1, 'broken'],
-  [/损坏/, 1, '损坏'],
-  [/\burgent\b/i, 1, 'urgent'],
-  [/紧急/, 1, '紧急'],
-  // Minor: polish or documentation, safe to schedule late.
-  [/\btypo\b/i, -1, 'typo'],
-  [/错别字/, -1, '错别字'],
-  [/cosmetic/i, -1, 'cosmetic'],
-  [/样式/, -1, '样式'],
-  [/\bdocs?\b/i, -1, 'docs'],
-  [/文档/, -1, '文档'],
-  [/refactor/i, -1, 'refactor'],
-  [/重构/, -1, '重构'],
-];
+import { PRIORITIES, scorePriority, suggestLabels, rankAssignees } from './triage-core.js';
 
 // A Jira issue key looks like PROJ-123: letters, then a dash, then digits.
 const ISSUE_KEY_PATTERN = /^[A-Z][A-Z0-9]+-\d+$/;
@@ -223,46 +181,10 @@ export async function fetchRelatedByKey(issueKey) {
     .sort((a, b) => b[1] - a[1])
     .map(([label]) => label);
 
-  // Who recently handled a similar issue? Same issue type scores 2, sharing a
-  // label scores 1 per shared label. The most frequent, then most recent,
-  // handler wins. "Handled" here means "is the assignee of a recent issue",
-  // which is the only handling signal the Jira API gives us cheaply.
-  const targetWords = new Set(tokenize(`${issue.summary} ${issue.description}`));
-  const candidateScores = new Map();
-  recentIssues.forEach((recent) => {
-    if (!recent.assignee || recent.key === issue.key) {
-      return;
-    }
-    let score = 0;
-    if (recent.type && recent.type === issue.type) {
-      score += 2;
-    }
-    recent.labels.forEach((label) => {
-      if (targetWords.has(label.toLowerCase())) {
-        score += 1;
-      }
-    });
-    if (score === 0) {
-      return;
-    }
-    const existing = candidateScores.get(recent.assignee.accountId) || {
-      accountId: recent.assignee.accountId,
-      displayName: recent.assignee.displayName,
-      score: 0,
-      handledCount: 0,
-      lastHandledKey: recent.key,
-      lastHandledAt: recent.updated,
-    };
-    existing.score += score;
-    existing.handledCount += 1;
-    if (recent.updated > existing.lastHandledAt) {
-      existing.lastHandledAt = recent.updated;
-      existing.lastHandledKey = recent.key;
-    }
-    candidateScores.set(recent.assignee.accountId, existing);
-  });
-  const assigneeCandidates = [...candidateScores.values()]
-    .sort((a, b) => b.score - a.score || b.lastHandledAt.localeCompare(a.lastHandledAt));
+  // Who recently handled a similar issue? Scoring lives in triage-core.js
+  // (rankAssignees) so it is unit-testable; see its comment for the limits
+  // of this signal.
+  const assigneeCandidates = rankAssignees(issue, recentIssues);
 
   return {
     ok: true,
@@ -284,13 +206,6 @@ export async function fetchRelatedByKey(issueKey) {
   };
 }
 
-// Split text into lowercase word tokens for label matching. ASCII words split
-// on non-alphanumerics; CJK text is matched by substring elsewhere, so it is
-// kept whole here.
-function tokenize(text) {
-  return text.toLowerCase().split(/[^a-z0-9\u4e00-\u9fff]+/).filter(Boolean);
-}
-
 // Build the four-item triage suggestion for an issue. This is pure logic over
 // data already fetched, so the panel, the agent and MCP clients all get the
 // same answer for the same issue. Returns { ok: true, suggestion } or
@@ -301,56 +216,13 @@ export async function suggestTriageForKey(issueKey) {
     return relatedResult;
   }
   const { issue, projectLabels, assigneeCandidates } = relatedResult.related;
-  const searchableText = `${issue.summary}\n${issue.description}`;
 
-  // --- 1. Priority: start at Medium (index 2) and move on real signals. ---
-  const matchedSignals = [];
-  let score = 2;
-  URGENCY_SIGNALS.forEach(([pattern, points, label]) => {
-    if (pattern.test(searchableText)) {
-      score += points;
-      matchedSignals.push(label);
-    }
-  });
-  if (issue.type === 'Bug') {
-    score += 1;
-    matchedSignals.push(`type is Bug`);
-  }
-  const openBlockingLinks = issue.linkedIssues.filter(
-    (linked) => linked.status !== 'Done' && (linked.priority === 'Highest' || linked.priority === 'High'),
-  );
-  if (openBlockingLinks.length > 0) {
-    score += 1;
-    matchedSignals.push(`linked to ${openBlockingLinks.map((linked) => linked.key).join(', ')} (${openBlockingLinks[0].priority}, open)`);
-  }
-  // Due date: an overdue issue is urgent even when its text is calm, and an
-  // issue due within days is more urgent than one with no deadline. The due
-  // date is a real field on the issue, not a guess. Overdue by N days adds 2,
-  // due within the next 3 days (or today) adds 1.
-  let dueDateEvidence = '';
-  if (issue.duedate) {
-    const due = new Date(`${issue.duedate}T00:00:00Z`);
-    const now = new Date();
-    const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
-    const daysOverdue = Math.floor((todayUtc - due.getTime()) / 86400000);
-    if (daysOverdue > 0) {
-      score += 2;
-      matchedSignals.push(`overdue by ${daysOverdue} day(s) (due ${issue.duedate})`);
-      dueDateEvidence = `Due date ${issue.duedate}: overdue by ${daysOverdue} day(s)`;
-    } else if (daysOverdue >= -3) {
-      score += 1;
-      matchedSignals.push(`due soon (${issue.duedate})`);
-      dueDateEvidence = `Due date ${issue.duedate}: due within 3 days`;
-    } else {
-      dueDateEvidence = `Due date ${issue.duedate}: not due soon`;
-    }
-  }
-  if (!issue.description && issue.linkedIssues.length === 0 && issue.type === 'Task') {
-    score -= 1;
-    matchedSignals.push('no description and no linked issues');
-  }
-  const clampedScore = Math.max(0, Math.min(4, score));
-  const priority = PRIORITIES[clampedScore];
+  // --- 1. Priority: pure scoring in triage-core.js (scorePriority). ---
+  const now = new Date();
+  const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const { priority, textSignals, dueSignal, dueDateEvidence, openBlockingLinks } =
+    scorePriority(issue, todayUtc);
+  const matchedSignals = dueSignal ? [...textSignals, dueSignal] : textSignals;
   let priorityReason;
   if (matchedSignals.length > 0) {
     priorityReason = `Priority ${priority}: ${matchedSignals.join('; ')}.`;
@@ -358,40 +230,31 @@ export async function suggestTriageForKey(issueKey) {
     priorityReason = `Priority ${priority}: no urgency signals in the summary or description, no blocking links, and the issue type is ${issue.type || 'unknown'} — routine work.`;
   }
 
-  // --- 2. Labels: only labels already used in this project, ranked by how ---
-  // --- well they match the issue text. At most three, zero is allowed. ---
-  const issueTokens = new Set(tokenize(searchableText));
-  const scoredLabels = projectLabels.map((label) => {
-    const labelLower = label.toLowerCase();
-    let labelScore = 0;
-    if (issueTokens.has(labelLower)) {
-      labelScore += 2;
-    }
-    issueTokens.forEach((token) => {
-      if (token.length > 3 && labelLower.includes(token)) {
-        labelScore += 1;
-      }
-    });
-    if (searchableText.toLowerCase().includes(labelLower)) {
-      labelScore += 1;
-    }
-    return { label, score: labelScore };
-  }).filter((entry) => entry.score > 0)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 3);
-  const labels = scoredLabels.map((entry) => entry.label);
+  // --- 2. Labels: only labels already used in this project, matched ---
+  // --- against the issue text, excluding labels already on the issue. ---
+  const labels = suggestLabels(issue, projectLabels);
   const labelsReason = labels.length > 0
     ? `Labels ${labels.join(', ')}: each is already used on issues in project ${issue.projectKey} and matches words in this issue's summary or description.`
     : `No labels suggested: none of the labels used in project ${issue.projectKey} matches this issue's text, and inventing a label would be worse than leaving labels unchanged.`;
 
   // --- 3. Assignee: the top candidate from recent similar work, or nobody. ---
+  // The reason states the actual basis: same-type precedent, label-word
+  // matches, or both. It must not claim same-type precedent when the score
+  // came only from label matches on other issue types.
   let assignee;
   if (assigneeCandidates.length > 0) {
     const best = assigneeCandidates[0];
+    const basis = [];
+    if (best.sameTypeCount > 0) {
+      basis.push(`assignee of ${best.sameTypeCount} recent ${issue.type || ''} issue(s)`);
+    }
+    if (best.labelMatchCount > 0) {
+      basis.push(`${best.labelMatchCount} label-word match(es) with this issue's text`);
+    }
     assignee = {
       accountId: best.accountId,
       displayName: best.displayName,
-      reason: `Suggested owner ${best.displayName}: assignee of ${best.handledCount} recent ${issue.type || ''} issue(s) in project ${issue.projectKey}, most recently ${best.lastHandledKey}.`,
+      reason: `Suggested owner ${best.displayName}: ${basis.join('; ')} in project ${issue.projectKey}, most recently ${best.lastHandledKey}.`,
     };
   } else {
     assignee = {
@@ -401,10 +264,11 @@ export async function suggestTriageForKey(issueKey) {
     };
   }
 
-  // --- 4. Confidence: count independent signals. ---
+  // --- 4. Confidence: count independent signals. The due date is its own
+  // evidence line and is never counted as a text signal. ---
   const evidence = [];
-  if (matchedSignals.length > 0) {
-    evidence.push(`Issue text and type: ${matchedSignals.join('; ')}`);
+  if (textSignals.length > 0) {
+    evidence.push(`Issue text and type: ${textSignals.join('; ')}`);
   }
   if (openBlockingLinks.length > 0) {
     evidence.push(`Linked issues: ${openBlockingLinks.map((linked) => `${linked.key} (${linked.priority}, ${linked.status})`).join(', ')}`);
@@ -416,16 +280,14 @@ export async function suggestTriageForKey(issueKey) {
     evidence.push(dueDateEvidence);
   }
   if (assigneeCandidates.length > 0) {
-    evidence.push(`Same-type precedent: ${assigneeCandidates[0].displayName} handled ${assigneeCandidates[0].handledCount} recent similar issue(s)`);
+    evidence.push(`Recent-assignee precedent: ${assigneeCandidates[0].displayName} handled ${assigneeCandidates[0].handledCount} recent similar issue(s)`);
   }
   if (issue.description) {
     evidence.push(`Description present (${issue.description.length} characters)`);
   } else {
     evidence.push('Description is empty');
   }
-  // Independent signals: text/type signals, blocking links, label matches,
-  // assignee precedent. Three or more means high confidence.
-  const signalCount = (matchedSignals.length > 0 ? 1 : 0)
+  const signalCount = (textSignals.length > 0 ? 1 : 0)
     + (openBlockingLinks.length > 0 ? 1 : 0)
     + (labels.length > 0 ? 1 : 0)
     + (assigneeCandidates.length > 0 ? 1 : 0);
@@ -467,8 +329,18 @@ export async function applyTriageToIssue(issueKey, changes) {
     fields.priority = { name: changes.priority };
     applied.priority = changes.priority;
   }
-  if (Array.isArray(changes.labels)) {
-    const cleanLabels = [...new Set(changes.labels.map((label) => String(label).trim()).filter(Boolean))].slice(0, 3);
+  if (Array.isArray(changes.labels) && changes.labels.length > 0) {
+    // Jira replaces the whole label list on write. Merge with the labels
+    // already on the issue so applying a suggestion never silently deletes
+    // labels a human put there.
+    const current = await fetchIssueByKey(key);
+    if (!current.ok) {
+      return { ok: false, error: `Could not read issue ${key} before applying labels: ${current.error}` };
+    }
+    const cleanLabels = [...new Set([
+      ...current.issue.labels,
+      ...changes.labels.map((label) => String(label).trim()).filter(Boolean),
+    ])];
     fields.labels = cleanLabels;
     applied.labels = cleanLabels;
   }
