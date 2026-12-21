@@ -14,7 +14,7 @@ jobs:
         with:
           node-version: 24
       - run: npm install -g @forge/cli
+      - run: npm ci
       - run: forge whoami
       - run: forge deploy -e production --non-interactive
       - run: forge install --upgrade -s one-atlas-edjr.atlassian.net -p Jira -e production --non-interactive --confirm-scopes
-        
